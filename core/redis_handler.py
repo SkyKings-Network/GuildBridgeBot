@@ -9,6 +9,11 @@ from core.colors import Color
 from core.config import RedisConfig
 from core.minecraft_bot import restart_in_progress
 
+# The sender of a request (the SkyKings Discord bot) gives up after 20 seconds. A request that
+# has waited longer than this for its turn is answered "timeout" instead of being carried out
+# long after the fact.
+STALE_AFTER = 25
+
 
 class RedisManager:
     def __init__(self, bot, mineflayer_bot=None):
@@ -23,6 +28,13 @@ class RedisManager:
         self.recieve_channel = RedisConfig.recieveChannel
         self.send_channel = RedisConfig.sendChannel
         self._response_waiters: dict[str, asyncio.Future] = {}
+        # In-game actions (invite, kick, setrank...) run one at a time, in the order they came in,
+        # but each request is served in its own task so that "status" is answered at once even
+        # when actions are queued up. They used to be handled one after another inside the
+        # reader: with the link to Minecraft dead, every setrank spent 8 seconds failing, the
+        # private bot kept sending more, and the bridge never got round to answering anything.
+        self._action_lock = asyncio.Lock()
+        self._serving: set = set()
         self.redis: redis.Redis = None
         self._restart: bool = True
         self._reconnect_delay: int = 5
@@ -85,29 +97,27 @@ class RedisManager:
             # TODO: write a success check for this
             return {"success": True}
         elif message_data["endpoint"] == "setrank":
-            await mineflayer_bot.chat(
-                "/g setrank " + message_data["data"]["username"] + " " + message_data["data"]["rank"]
-                )
-            # wait for either hypixel_guild_member_promote or hypixel_guild_member_demote
-            # return on first completed event
+            # wait for either hypixel_guild_member_promote or hypixel_guild_member_demote.
+            # The listeners go up before the command is sent, or a quick answer could be missed.
             chk = lambda p, f, t: ((p.lower() == message_data["data"]["username"].lower() and
                                    t.lower() == message_data["data"]["rank"].lower()) if (p is not None and t is not None) else False)
+            waiters = [
+                asyncio.ensure_future(self.bot.wait_for("hypixel_guild_member_promote", timeout=10, check=chk)),
+                asyncio.ensure_future(self.bot.wait_for("hypixel_guild_member_demote", timeout=10, check=chk)),
+            ]
             try:
-                await asyncio.wait(
-                    [
-                        self.bot.wait_for(
-                            "hypixel_guild_member_promote", timeout=10,
-                            check=chk,
-                        ),
-                        self.bot.wait_for(
-                            "hypixel_guild_member_demote", timeout=10,
-                            check=chk,
-                        )
-                    ],
-                    return_when=asyncio.FIRST_COMPLETED,
-                    timeout=10,
-                )
-            except asyncio.TimeoutError:
+                await mineflayer_bot.chat(
+                    "/g setrank " + message_data["data"]["username"] + " " + message_data["data"]["rank"]
+                    )
+                done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED, timeout=10)
+                confirmed = any(not t.cancelled() and t.exception() is None for t in done)
+            finally:
+                for waiter in waiters:
+                    if not waiter.done():
+                        waiter.cancel()
+                    elif not waiter.cancelled():
+                        waiter.exception()      # retrieved, so a timed-out listener doesn't log "never retrieved"
+            if not confirmed:
                 return {"success": False, "error": "timeout"}
             return {"success": True}
         elif message_data["endpoint"] == "promote":
@@ -149,6 +159,32 @@ class RedisManager:
             return {"success": False, "error": returned[1]}
 
         return {"success": False, "error": "invalid endpoint"}
+
+    async def _serve(self, message_data, received):
+        """Answer one request. Always sends a reply, whatever happens."""
+        try:
+            if message_data.get("endpoint") == "status":
+                response = await self.process_request(message_data)      # instant: never queued
+            else:
+                async with self._action_lock:
+                    if time.monotonic() - received > STALE_AFTER:
+                        print(f"{Color.MAGENTA}Redis{Color.RESET} > Dropping a {message_data.get('endpoint')} request "
+                              f"that waited {int(time.monotonic() - received)}s for its turn (the sender has given up)")
+                        response = {"success": False, "error": "timeout"}
+                    else:
+                        response = await self.process_request(message_data)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            response = {"success": False, "error": str(e) or type(e).__name__}
+            print(f"{Color.MAGENTA}Redis{Color.RESET} > Error processing request\n" + str(e))
+            traceback.print_exc()
+            print("Payload: " + str(message_data))
+        try:
+            await self.send_message(type="response", uuid=message_data["uuid"], data=response)
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            # (Redis is reconnecting: the sender will time out, there is nothing else to do)
+            print(f"{Color.MAGENTA}Redis{Color.RESET} > Could not send the answer to a request: {e}")
 
     async def reader(self):
         try:
@@ -196,24 +232,9 @@ class RedisManager:
                         )
                         continue
                     print(f"{Color.MAGENTA}Redis{Color.RESET} > Handling message from {message_data.get('source')}")
-                    try:
-                        response = await self.process_request(message_data)
-                    except Exception as e:  # pylint: disable=broad-exception-caught
-                        # Still answer: the sender would otherwise wait the full 20 seconds.
-                        await self.send_message(
-                            type="response",
-                            uuid=message_data["uuid"],
-                            data={"success": False, "error": str(e) or type(e).__name__},
-                        )
-                        print(f"{Color.MAGENTA}Redis{Color.RESET} > Error processing request\n" + str(e))
-                        traceback.print_exc()
-                        print("Payload: " + str(message_data))
-                        continue
-                    await self.send_message(
-                        type="response",
-                        uuid=message_data["uuid"],
-                        data=response,
-                    )
+                    serving = asyncio.create_task(self._serve(message_data, time.monotonic()))
+                    self._serving.add(serving)
+                    serving.add_done_callback(self._serving.discard)
         except asyncio.CancelledError:
             print(f"{Color.MAGENTA}Redis{Color.RESET} > Task Cancelled")
             self._restart = False
@@ -306,6 +327,8 @@ class RedisManager:
             current = asyncio.current_task()
             if current is not self.read_task:
                 self.read_task.cancel()
+        for serving in list(self._serving):
+            serving.cancel()
 
     @classmethod
     async def create(cls, discord_bot, mineflayer_bot):

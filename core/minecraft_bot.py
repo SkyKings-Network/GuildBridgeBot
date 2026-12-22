@@ -33,6 +33,27 @@ BACKOFF_FIRST = 5
 BACKOFF_MAX = 300
 STARTUP_LIMIT = 240        # a login that takes longer than this is stuck: start over
 WATCHDOG_EVERY = 30
+# The bot is a Python program talking to a Node helper (the part that really talks to Minecraft).
+# That helper can hang or die without Minecraft saying anything: no "end", no "kicked", so
+# the bot keeps believing it is online while every chat() times out. Seen for real: a bridge
+# that sat like that until someone ran `docker restart`. Two ways of noticing, then starting over:
+CHAT_TIMEOUT_LIMIT = 3     # chat() timeouts in a row
+PROBE_TIMEOUT = 12         # seconds for a read of a plain property of the bot, instant when it is healthy
+PROBE_FAILURES_LIMIT = 2   # failed probes in a row (the watchdog probes every WATCHDOG_EVERY seconds)
+# Last resort, when nothing above brings the bot back: leave the program, so that Docker
+# (restart: unless-stopped) starts it fresh, which is what restarting it by hand did.
+GIVE_UP_AFTER = 900        # seconds with no logged-in bot
+
+
+def _in_thread(fn, *args):
+    """Run a restart without blocking the caller: a restart waits out its backoff and may keep
+    retrying for a long time, and the watchdog must keep ticking meanwhile."""
+    threading.Thread(target=fn, args=args, daemon=True, name="minecraft-restart").start()
+
+
+def _hard_exit(code: int):
+    sys.stdout.flush()
+    os._exit(code)
 
 
 def backoff_seconds(failures: int) -> int:
@@ -87,6 +108,8 @@ class MinecraftBotManager:
         self._stopped = False          # stop() has run: ignore any late events from this bot
         self.created_at = time.time()
         self.online_since = None
+        self._chat_timeouts = 0        # chat() timeouts in a row
+        self._probe_failures = 0       # failed watchdog probes in a row
         if SettingsConfig.printChat:
             print(f"{Color.GREEN}Minecraft{Color.RESET} > {Color.YELLOW}[WARNING]{Color.RESET} Chat logging is enabled!")
 
@@ -103,7 +126,7 @@ class MinecraftBotManager:
         """What the "status" request answers: enough to tell logged in, logging in, and down apart."""
         if self._online:
             return {"online": True, "state": "online", "online_for": int(time.time() - (self.online_since or self.created_at)),
-                    "failures": _health["failures"]}
+                    "failures": _health["failures"], "chat_failures": self._chat_timeouts}
         return {"online": False, "state": "starting" if self._starting or not self._stopped else "offline",
                 "starting_for": int(time.time() - self.created_at), "failures": _health["failures"]}
 
@@ -121,12 +144,32 @@ class MinecraftBotManager:
                 timeout=15,
             )
         except asyncio.TimeoutError:
-            print(f"{Color.GREEN}Minecraft{Color.RESET} > chat() timed out - message may not have been sent")
+            self._chat_timed_out()
         except Exception as e:
             if "Timed out accessing 'chat'" in str(e) or ("Timed out" in str(e) and "chat" in str(e)):
-                print(f"{Color.GREEN}Minecraft{Color.RESET} > chat() timed out - message may not have been sent")
+                self._chat_timed_out()
             else:
                 raise
+        else:
+            self._chat_timeouts = 0
+
+    def _chat_timed_out(self):
+        print(f"{Color.GREEN}Minecraft{Color.RESET} > chat() timed out - message may not have been sent")
+        self._chat_timeouts += 1
+        if self._chat_timeouts >= CHAT_TIMEOUT_LIMIT and not self._stopped:
+            print(f"{Color.GREEN}Minecraft{Color.RESET} > chat() has timed out {self._chat_timeouts} times in a row: "
+                  "the link to Minecraft is not answering, starting over")
+            # stop() waits for the new login, so not on the event loop
+            _in_thread(self.stop, True)
+
+    async def responds(self, timeout: float = PROBE_TIMEOUT) -> bool:
+        """Is the Node side still answering? Reads a plain property of the bot: instant while
+        the link works, and raises or times out when it is dead."""
+        try:
+            await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, lambda: self.bot.username), timeout)
+            return True
+        except Exception:
+            return False
 
     def stop(self, restart: bool = True):
         # A kick fires both "kicked" and "end", and the watchdog may also be here: only the
@@ -360,22 +403,45 @@ class MinecraftBotManager:
 
     @staticmethod
     async def watchdog(client):
-        """Checks every WATCHDOG_EVERY seconds that there is a bot, and that it is getting
-        somewhere. The restart handlers above cover a disconnect they hear about; this covers
-        the ones they never do (a login that hangs, a restart that failed, an event that was lost)."""
-        loop = asyncio.get_running_loop()
+        """Every WATCHDOG_EVERY seconds: is there a bot, is it getting somewhere, and (once it
+        is logged in) does the link to Minecraft still answer? The restart handlers above
+        cover a disconnect they hear about; this covers the ones they never do (a login that
+        hangs, a restart that failed, an event that was lost, a Node helper that died)."""
+        unavailable_since = None
         while not client.is_closed():
             await asyncio.sleep(WATCHDOG_EVERY)
             try:
                 bot = client.mineflayer_bot
+                now = time.time()
+                if bot is not None and bot.is_online():
+                    unavailable_since = None
+                    if await bot.responds():
+                        bot._probe_failures = 0
+                    else:
+                        bot._probe_failures += 1
+                        print(f"{Color.GREEN}Minecraft{Color.RESET} > Watchdog: the link to Minecraft did not answer "
+                              f"({bot._probe_failures}/{PROBE_FAILURES_LIMIT})")
+                        if bot._probe_failures >= PROBE_FAILURES_LIMIT:
+                            print(f"{Color.GREEN}Minecraft{Color.RESET} > Watchdog: it is not coming back, starting over")
+                            _in_thread(bot.stop, True)
+                    continue
+
+                # No bot, or not logged in (yet)
+                if unavailable_since is None:
+                    unavailable_since = now
+                elif now - unavailable_since > GIVE_UP_AFTER:
+                    print(f"{Color.GREEN}Minecraft{Color.RESET} > Watchdog: no logged-in bot for {int((now - unavailable_since) // 60)} "
+                          "minutes, leaving so that Docker starts the program again")
+                    _hard_exit(1)
+                    return
                 if _restart_lock.locked():
                     continue                      # a restart is already waiting or logging in
                 if bot is None:
                     print(f"{Color.GREEN}Minecraft{Color.RESET} > Watchdog: there is no bot, starting one")
-                    await loop.run_in_executor(None, ensure_bot, client)
-                elif not bot.is_online() and time.time() - bot.created_at > STARTUP_LIMIT:
+                    _in_thread(ensure_bot, client)
+                elif not bot.is_online() and now - bot.created_at > STARTUP_LIMIT:
                     print(f"{Color.GREEN}Minecraft{Color.RESET} > Watchdog: still not logged in after {STARTUP_LIMIT}s, starting over")
-                    await loop.run_in_executor(None, bot.stop, True)
+                    _in_thread(bot.stop, True)
             except Exception as e:
                 print(f"{Color.GREEN}Minecraft{Color.RESET} > Watchdog error: {e}")
                 traceback.print_exc()
