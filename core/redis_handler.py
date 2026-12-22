@@ -1,11 +1,13 @@
 import asyncio
 import json
+import time
 import traceback
 import uuid
 import redis.asyncio as redis
 
 from core.colors import Color
 from core.config import RedisConfig
+from core.minecraft_bot import restart_in_progress
 
 
 class RedisManager:
@@ -23,8 +25,10 @@ class RedisManager:
         self._response_waiters: dict[str, asyncio.Future] = {}
         self.redis: redis.Redis = None
         self._restart: bool = True
-        self._reconnect_delay: int = 30
-        self._max_reconnect_delay: int = 600
+        self._reconnect_delay: int = 5
+        # Was 10 minutes: a few Redis hiccups in a row and the bridge stayed deaf (the Discord
+        # bot saw "no answer") for ten minutes after Redis was already back.
+        self._max_reconnect_delay: int = 60
 
     @property
     def running(self):
@@ -46,7 +50,14 @@ class RedisManager:
 
     async def process_request(self, message_data):
         mineflayer_bot = self.mineflayer_bot
-        if mineflayer_bot is None:
+        if message_data.get("endpoint") == "status":
+            # Answers at once and sends nothing in-game: the Discord bot's dashboard uses it to
+            # tell "program down" (no answer) from "logged out of Hypixel" (online: false).
+            if mineflayer_bot is None:
+                return {"success": True, "online": False, "state": "starting" if restart_in_progress() else "offline"}
+            return {"success": True, **mineflayer_bot.status()}
+        if mineflayer_bot is None or not mineflayer_bot.is_online():
+            # Logged out of Hypixel (reconnecting): the sender retries in a few seconds.
             return {"success": False, "error": "bot not connected"}
         if message_data["endpoint"] == "alive":
             await mineflayer_bot.chat("/ping")
@@ -147,13 +158,21 @@ class RedisManager:
                 await pubsub.subscribe(channel)
                 print(f"{Color.MAGENTA}Redis{Color.RESET} > Subscribed to {channel}")
                 self._reconnect_delay = 5
+                last_heartbeat = time.monotonic()
                 while (not self.bot.is_closed()) and self.running:
                     try:
                         message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=10)
                     except asyncio.TimeoutError:
-                        continue
+                        message = None
                     if message is None:
+                        # A connection that died without telling us (Redis restarted, the network
+                        # dropped) gives no error here: it just stops delivering, and the Discord
+                        # bot sees "no answer" while this program looks fine. Check every 30s.
+                        if time.monotonic() - last_heartbeat > 30:
+                            await asyncio.wait_for(self.redis.ping(), timeout=10)
+                            last_heartbeat = time.monotonic()
                         continue
+                    last_heartbeat = time.monotonic()
                     try:
                         message_data = json.loads(message["data"])
                     except json.JSONDecodeError as e:  # pylint: disable=broad-exception-caught
@@ -166,7 +185,7 @@ class RedisManager:
                         continue
                     if message_data["type"] == "response":
                         future = self._response_waiters.get(message_data["uuid"])
-                        if future is not None:
+                        if future is not None and not future.done():
                             future.set_result(message_data["data"])
                         continue
                     if message_data.get("source") == self.client_name:
@@ -180,10 +199,11 @@ class RedisManager:
                     try:
                         response = await self.process_request(message_data)
                     except Exception as e:  # pylint: disable=broad-exception-caught
+                        # Still answer: the sender would otherwise wait the full 20 seconds.
                         await self.send_message(
                             type="response",
                             uuid=message_data["uuid"],
-                            data={"error": str(e)},
+                            data={"success": False, "error": str(e) or type(e).__name__},
                         )
                         print(f"{Color.MAGENTA}Redis{Color.RESET} > Error processing request\n" + str(e))
                         traceback.print_exc()
@@ -203,18 +223,21 @@ class RedisManager:
         except Exception as e:  # pylint: disable=broad-exception-caught
             print(f"{Color.MAGENTA}Redis{Color.RESET} > Critical error occurred\n" + str(e))
             traceback.print_exc()
-            content = f"Critical error occurred in RedisManager: {e}"
-            content += "\n```\n" + traceback.format_exc() + "\n```"
-            if len(content) > 2000:
-                # remove end codeblock, send first chunk, then send rest w/ block
-                content = content[:-4]
-                for i in range(0, len(content), 2000):
-                    if i == 0:
-                        await self.bot.send_debug_message(content[i:i + 1996] + "\n```")
-                    else:
-                        await self.bot.send_debug_message("```\n" + content[i:i + 1992] + "\n```")
-            else:
-                await self.bot.send_debug_message(content)
+            try:
+                content = f"Critical error occurred in RedisManager: {e}"
+                content += "\n```\n" + traceback.format_exc() + "\n```"
+                if len(content) > 2000:
+                    # remove end codeblock, send first chunk, then send rest w/ block
+                    content = content[:-4]
+                    for i in range(0, len(content), 2000):
+                        if i == 0:
+                            await self.bot.send_debug_message(content[i:i + 1996] + "\n```")
+                        else:
+                            await self.bot.send_debug_message("```\n" + content[i:i + 1992] + "\n```")
+                else:
+                    await self.bot.send_debug_message(content)
+            except Exception as debug_error:  # a failing debug message used to skip the reconnect below
+                print(f"{Color.MAGENTA}Redis{Color.RESET} > Could not send the debug message: {debug_error}")
         finally:
             if self.redis is not None:
                 try:

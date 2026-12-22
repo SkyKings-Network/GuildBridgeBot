@@ -14,7 +14,7 @@ from discord.ext import commands
 
 from core.colors import Color
 from core.config import DiscordConfig, RedisConfig, DataConfig, SettingsConfig
-from core.minecraft_bot import MinecraftBotManager
+from core.minecraft_bot import MinecraftBotManager, ensure_bot
 from core.redis_handler import RedisManager
 
 regex = re.compile(r"Guild > ([\[\]+ a-zA-Z0-9_]+): (.+)")
@@ -73,6 +73,7 @@ class DiscordBridgeBot(commands.Bot):
         self.invite_queue: asyncio.Queue | None = None
         self._current_invite_future: asyncio.Future | None = None
         self._proc_inv_task: asyncio.Task | None = None
+        self._watchdog_task: asyncio.Task | None = None
         self.webhook: discord.Webhook | None = None
         self.officer_webhook: discord.Webhook | None = None
         self.debug_webhook: discord.Webhook | None = None
@@ -81,7 +82,7 @@ class DiscordBridgeBot(commands.Bot):
         self.add_check(self.ready_check)
 
     async def ready_check(self, ctx):
-        return self.is_ready() and self.mineflayer_bot.is_ready()
+        return self.is_ready() and self.mineflayer_bot is not None and self.mineflayer_bot.is_ready()
 
     def get_intents(self) -> discord.Intents:
         """Returns a mutable intents class for the bot."""
@@ -103,6 +104,8 @@ class DiscordBridgeBot(commands.Bot):
 
     async def send_invite(self, username):
         fut = asyncio.Future()
+        if self.invite_queue is None:
+            self.invite_queue = asyncio.Queue()
         self.invite_queue.put_nowait([username, fut])
         if self._proc_inv_task is None or self._proc_inv_task.done():
             self._proc_inv_task = asyncio.create_task(self._process_invites())
@@ -138,12 +141,16 @@ class DiscordBridgeBot(commands.Bot):
         self.init_webhooks()
         if self.mineflayer_bot is None:
             print(f"{Color.CYAN}Discord{Color.RESET} > Starting the Minecraft bot...")
+            # In a thread: logging in takes a while and must not stall Discord. If it fails the
+            # program no longer exits (and gets restarted in a tight loop by Docker): the
+            # watchdog below keeps trying, with growing pauses.
             try:
-                self.mineflayer_bot = MinecraftBotManager.createbot(self)
+                await asyncio.get_running_loop().run_in_executor(None, lambda: ensure_bot(self, initial=True))
             except Exception as e:
                 print(f"{Color.CYAN}Discord{Color.RESET} > Failed to start Minecraft bot: {e}")
                 traceback.print_exc()
-                return await self.close()
+        if self._watchdog_task is None or self._watchdog_task.done():
+            self._watchdog_task = asyncio.create_task(MinecraftBotManager.watchdog(self))
         if self.redis_manager is None and RedisConfig.host:
             print(f"{Color.CYAN}Discord{Color.RESET} > Starting the Redis manager...")
             self.redis_manager = await RedisManager.create(self, self.mineflayer_bot)
@@ -167,7 +174,8 @@ class DiscordBridgeBot(commands.Bot):
             if str(message.content).startswith(DiscordConfig.prefix) and message.channel.id in (DiscordConfig.channel,
                                                                                                 DiscordConfig.officerChannel):
                 await self.process_commands(message)
-            elif not self.mineflayer_bot.is_online():
+            elif self.mineflayer_bot is None or not self.mineflayer_bot.is_online():
+                # (the bot is None while it reconnects: this used to raise on every chat message)
                 return
             elif message.channel.id == DiscordConfig.channel:
                 await self.send_minecraft_user_message(message.author.display_name, message)
@@ -212,6 +220,8 @@ class DiscordBridgeBot(commands.Bot):
             print(f"{Color.CYAN}Discord{Color.RESET} > Stopping Minecraft bot...")
             self.mineflayer_bot.stop(False)
             print(f"{Color.CYAN}Discord{Color.RESET} > Minecraft bot has been stopped.")
+        if self._watchdog_task is not None:
+            self._watchdog_task.cancel()
         if self.redis_manager is not None:
             print(f"{Color.CYAN}Discord{Color.RESET} > Stopping redis...")
             await self.redis_manager.close()
@@ -227,9 +237,22 @@ class DiscordBridgeBot(commands.Bot):
                 username, fut = await self.invite_queue.get()
                 print(f"{Color.CYAN}Discord{Color.RESET} > Processing invite for {username}")
                 self._current_invite_future = fut
-                await self.mineflayer_bot.chat(f"/g invite {username}")
                 try:
-                    await asyncio.wait_for(fut, timeout=10)
+                    if self.mineflayer_bot is None or not self.mineflayer_bot.is_online():
+                        raise RuntimeError("bot not connected")
+                    await self.mineflayer_bot.chat(f"/g invite {username}")
+                except Exception as e:
+                    # The bot is mid-reconnect (or the chat call failed). This used to raise out of
+                    # the loop: the invite processor stopped and this invite's caller waited for ever.
+                    print(f"{Color.CYAN}Discord{Color.RESET} > Could not send the invite for {username}: {e}")
+                    if not fut.done():
+                        fut.set_result((False, "bot not connected"))
+                    self._current_invite_future = None
+                    continue
+                try:
+                    # shield: wait_for cancels what it waits on when it times out, which left the
+                    # caller with a CancelledError instead of the 'timeout' answer set below
+                    await asyncio.wait_for(asyncio.shield(fut), timeout=10)
                 except asyncio.TimeoutError:
                     pass
                 if not fut.done():
